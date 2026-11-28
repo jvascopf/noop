@@ -53,3 +53,8 @@ build="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")"
 echo "==> Installing NOOP $version ($build) @ $(git rev-parse --short HEAD)"
 xcrun devicectl device install app --device "$device" "$app" >/dev/null
 echo "Installed."
+# A free Apple ID's profile lasts 7 days, and a rebuild reuses it until it lapses; after that the app shows
+# as unavailable on the phone until it is reinstalled.
+expires="$(security cms -D -i "$app/embedded.mobileprovision" 2>/dev/null \
+  | plutil -extract ExpirationDate raw -o - - 2>/dev/null || true)"
+[[ -n "$expires" ]] && echo "Signing profile valid until $expires; reinstall before then."
