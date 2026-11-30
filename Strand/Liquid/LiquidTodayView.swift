@@ -28,6 +28,7 @@ struct LiquidTodayView: View {
     // would re-render all of Today every second (the exact churn the LiveState leaves isolate). BLEManager
     // only publishes connect/discovery state, never HR. Injected at the app roots beside .environmentObject(model).
     @EnvironmentObject var ble: BLEManager
+    @EnvironmentObject var intelligence: IntelligenceEngine
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Low Power Mode — and the in-app "Reduce motion in NOOP" toggle — pose the sky still too, the
     /// behaviour the comment on the sky branch below has always described. Neither has a SwiftUI
@@ -77,6 +78,10 @@ struct LiquidTodayView: View {
     /// strap whose history never offloads, where heart rate exists ONLY for the windows it was connected.
     @State private var hrSegments: [String] = []
     @State private var workouts: [WorkoutRow] = [] // newest-first
+    /// The last workout opened from its card, and the one being edited from there (personal fork): the card
+    /// opens that session's detail rather than the Workouts list.
+    @State private var openedWorkout: TodayWorkoutTarget?
+    @State private var editedWorkout: TodayWorkoutTarget?
     /// #today-hosted-cards: the shared SleepModel that backs every SleepModel-derived hosted sleep card
     /// (Stages vs typical today; more to follow). Built ONCE in `load()` from the SAME inputs the Sleep tab
     /// uses (`SleepModel.build`), and only when a sleep-origin card is actually hosted — so a Today with no
@@ -482,6 +487,36 @@ struct LiquidTodayView: View {
         }
         .sheet(isPresented: $showCoachLauncher) {
             CoachLauncherSheet()
+        }
+        .sheet(item: $openedWorkout) { target in
+            NavigationStack {
+                WorkoutDetailView(row: target.row, onEdit: { row in
+                    openedWorkout = nil
+                    Task {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        editedWorkout = TodayWorkoutTarget(row: row)
+                    }
+                })
+                .environmentObject(repo)
+            }
+            #if os(iOS)
+            .noopSheetPresentation(largeFirst: true)
+            #else
+            .frame(width: 620, height: 720)
+            #endif
+        }
+        .sheet(item: $editedWorkout) { target in
+            ManualWorkoutSheet(editing: target.row,
+                               estimateKcal: { [intelligence] start, end in
+                                   await intelligence.estimateManualWorkoutKcal(start: start, end: end)
+                               }) { row, replacing in
+                Task {
+                    // The same save the Workouts list runs for an edit.
+                    await repo.saveManualWorkout(row, replacing: replacing)
+                    await intelligence.analyzeRecent()
+                    await load()
+                }
+            }
         }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -1456,11 +1491,19 @@ struct LiquidTodayView: View {
 
     // MARK: - Last workouts
 
+    /// A workout the card opens, wrapped so `.sheet(item:)` can present it.
+    struct TodayWorkoutTarget: Identifiable {
+        let row: WorkoutRow
+        let id = UUID()
+    }
+
     private var lastWorkoutsSection: some View {
         VStack(spacing: 8) {
             sectionHead("LAST WORKOUTS", trailing: "\(workouts.count) total")
             if let w = workouts.first {
-                NavigationLink(value: TabRoute.workouts) { workoutCard(w) }
+                // Personal fork: straight to this session's detail. The Workouts list was one tap further
+                // and then the session had to be found again.
+                Button { openedWorkout = TodayWorkoutTarget(row: w) } label: { workoutCard(w) }
                     .buttonStyle(LiquidPressStyle())
             } else {
                 card {
