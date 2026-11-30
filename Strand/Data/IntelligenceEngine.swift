@@ -3340,11 +3340,19 @@ final class IntelligenceEngine: ObservableObject {
             let entry = recorded.first { $0.matches(row, deviceId: workoutDeviceId) }
             guard entry != nil || ManualWorkoutRescore.looksUnderScored(currentKcal: row.energyKcal) || row.strain == nil else { continue }
             let key = "\(workoutDeviceId):\(row.startTs):\(row.sport)"
-            let fingerprint = entry == nil ? nil : await repo.hrFingerprintUnion(from: row.startTs, to: row.endTs)
+            // Personal fork: a chest strap's rows are part of the fingerprint, so a session recorded before
+            // chest-first scoring existed is rescored once.
+            let fingerprint = entry == nil ? nil
+                : await repo.hrFingerprintUnion(from: row.startTs, to: row.endTs)
+                    + "|chest:" + (await repo.chestHRFingerprint(from: row.startTs, to: row.endTs))
             if let fingerprint, recordedWorkoutFingerprints[key] == fingerprint { continue }
             let samples: [HRSample]
+            var chestSamples = 0
             if entry != nil {
-                samples = await repo.hrSamples(from: row.startTs, to: row.endTs, limit: 200_000)
+                // Personal fork: a chest strap's HR wins over the wrist wherever it recorded.
+                let reading = await repo.workoutHRReading(from: row.startTs, to: row.endTs, source: row.source)
+                samples = reading.samples
+                chestSamples = reading.chestSamples
             } else {
                 guard let stored = try? await store.hrSamples(deviceId: workoutDeviceId, from: row.startTs, to: row.endTs, limit: 20_000) else { continue }
                 samples = stored
@@ -3354,14 +3362,17 @@ final class IntelligenceEngine: ObservableObject {
                 ManualWorkoutRescore.scored(windowSamples: entry?.activeSamples(samples) ?? samples,
                                            profile: up, hrMax: hrMax, restingHR: restingHR, effortMethod: effortMethod)
             }.value
+            // Personal fork: chest-strap HR is the better measurement, so it replaces the figures even when they
+            // come out lower; the improvement gate guards wrist-only rescores as before.
+            let chestDriven = chestSamples > 0
             guard let s = scored,
-                  ManualWorkoutRescore.improves(s, over: row.energyKcal, currentStrain: row.strain,
-                                                allowStrainOnlyFill: true)
+                  chestDriven || ManualWorkoutRescore.improves(s, over: row.energyKcal, currentStrain: row.strain,
+                                                               allowStrainOnlyFill: true)
             else { continue }
             // Never lower a summed kcal: only take the recomputed kcal when it genuinely beats the stored
             // value; a strain-only fill (merged row) keeps the existing summed energyKcal.
             let kcalBeatsStored = (s.kcal ?? 0) > (row.energyKcal ?? 0) + ManualWorkoutRescore.improvementMarginKcal
-            let energyKcal = kcalBeatsStored ? s.kcal : row.energyKcal
+            let energyKcal = (kcalBeatsStored || (chestDriven && s.kcal != nil)) ? s.kcal : row.energyKcal
             updated.append(WorkoutRow(
                 startTs: row.startTs, endTs: row.endTs, sport: row.sport, source: row.source,
                 durationS: row.durationS, energyKcal: energyKcal, avgHr: s.avgHr, maxHr: s.maxHr,

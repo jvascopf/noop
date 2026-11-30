@@ -50,6 +50,8 @@ struct WorkoutDetailView: View {
 
     /// Loaded HR curve over the session window (5-min-ish bucket means). Empty until loaded.
     @State private var hrPoints: [TrendPoint] = []
+    /// The devices whose heart rate this session's figures come from (personal fork).
+    @State private var hrSources: [WorkoutHRMerge.Source] = []
     /// Per-zone MINUTES for the zones bar: imported zones (duration-weighted) when present, else the
     /// window's raw HR samples binned into age-derived %HRmax zones. nil = no zone split to show.
     @State private var zoneMinutes: [Double]? = nil
@@ -110,6 +112,22 @@ struct WorkoutDetailView: View {
         .task { await load() }
     }
 
+    /// "Recorded by Polar H10, 18 min · WHOOP 4.0, 49 min": the devices behind the session's heart rate,
+    /// chest strap first, with the minutes each supplied (personal fork). Nil with no HR. One device is
+    /// named without minutes.
+    static func recordedByText(_ sources: [WorkoutHRMerge.Source]) -> String? {
+        guard !sources.isEmpty else { return nil }
+        let parts: String
+        if sources.count == 1 {
+            parts = sources[0].name
+        } else {
+            parts = sources.map {
+                String(format: String(localized: "%@, %lld min"), $0.name, Int((Double($0.samples) / 60).rounded()))
+            }.joined(separator: " · ")
+        }
+        return String(format: String(localized: "Heart rate recorded by %@"), parts)
+    }
+
     /// Whether the detail offers Edit: a manual or detected session, never imported history.
     static func isEditable(source: String) -> Bool {
         switch WorkoutSource.classify(source) {
@@ -133,6 +151,7 @@ struct WorkoutDetailView: View {
         // HR curve over the exact session window — a finer bucket than the 24h chart so a short run
         // still reads as a curve, not a handful of points.
         let buckets = await repo.workoutHrBuckets(from: row.startTs, to: row.endTs, source: row.source)
+        let sources = await repo.workoutHRReading(from: row.startTs, to: row.endTs, source: row.source).sources
         let points = buckets.map { TrendPoint(date: Date(timeIntervalSince1970: TimeInterval($0.ts)), value: $0.bpm) }
 
         // Zones: prefer the imported per-workout percentages (a WHOOP-computed split), and only fall
@@ -176,6 +195,7 @@ struct WorkoutDetailView: View {
         await MainActor.run {
             self.route = routePoints
             self.hrPoints = points
+            self.hrSources = sources
             self.zoneMinutes = minutes
             self.zonesFromImport = fromImport
             self.heartRateRecovery = hrr
@@ -453,6 +473,12 @@ struct WorkoutDetailView: View {
                 // stay from the recorded session (preservingCaptured keeps the captured strain/zones). When
                 // the typed average disagrees materially with this trace's own mean AND the row carries that
                 // captured strain/zones, say so plainly. We do NOT re-score from the typed number.
+                if let recordedBy = Self.recordedByText(hrSources) {
+                    Text(recordedBy)
+                        .font(StrandFont.footnote)
+                        .foregroundStyle(StrandPalette.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if avgHrEditedDisclosure(traceMean: values.reduce(0, +) / Double(values.count)) {
                     Text("The average above was edited. The graph, zones and Effort stay from the recorded session.")
                         .font(StrandFont.footnote)

@@ -1397,7 +1397,16 @@ final class HealthKitBridge: ObservableObject {
         for w in computed + mine where w.source != HealthKitBridge.appleWorkoutSource {
             byKey["\(w.startTs):\(w.sport)"] = w
         }
-        let rows = byKey.values.sorted { $0.startTs < $1.startTs }
+        // Personal fork: leave out a session another app (Strava, a watch) already wrote to Health, so Health
+        // holds one copy rather than two overlapping workouts with their energy counted twice. Read from the
+        // imported rows, which never include our own (`notNoopAuthored`). A copy we wrote earlier is then an
+        // orphan and the reconciliation below removes it.
+        let importedRead = try? await whoopStore.workouts(deviceId: HealthKitBridge.appleWorkoutSource,
+                                                          from: fromTs - 6 * 3600, to: toTs,
+                                                          limit: Self.workoutReadLimit)
+        let imported = (importedRead ?? []).filter { $0.source == HealthKitBridge.appleWorkoutSource }
+        let rows = byKey.values.filter { !WorkoutSource.coveredInHealth($0, byImported: imported) }
+            .sorted { $0.startTs < $1.startTs }
 
         func key(_ row: WorkoutRow) -> String { HealthWriteback.appleHealthWorkoutKey(startTs: row.startTs) }
         // Unchanged rows and a complete read: nothing to reconcile or rewrite. A failed or capped read never

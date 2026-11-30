@@ -209,6 +209,15 @@ enum WorkoutSource: Equatable {
         return Double(overlap) > 0.5 * Double(shorter)
     }
 
+    /// Whether another app already put `row`'s session in Apple Health (personal fork): an imported Health
+    /// workout overlaps it by more than half of the shorter of the two, whatever either calls the sport.
+    /// NOOP then leaves Health that app's copy instead of writing a second, overlapping workout. Sport is
+    /// ignored because a session saved here as a generic "Workout" is the same run Strava logged as
+    /// "Running".
+    static func coveredInHealth(_ row: WorkoutRow, byImported imported: [WorkoutRow]) -> Bool {
+        imported.contains { detectedShadowsReal(row, $0) }
+    }
+
     /// Drop every DETECTED row whose window shadows a REAL (non-detected) session in the same list (#975), so
     /// the live/manual session and its detected twin never both show. Order-stable; a list with no detected
     /// row, or no real row, passes through unchanged. Runs before `dedupCrossSource`.

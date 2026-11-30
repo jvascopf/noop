@@ -3384,6 +3384,11 @@ final class Repository: ObservableObject {
         guard to > from else { return [] }
         let span = to - from
         let bucket = max(15, min(300, span / 120))
+        // Personal fork: a session a chest strap recorded plots the merged series its figures come from.
+        if [.manual, .detected].contains(WorkoutSource.classify(source)) {
+            let reading = await workoutHRReading(from: from, to: to, source: source)
+            if reading.chestSamples > 0 { return WorkoutHRMerge.buckets(reading.samples, bucketSeconds: bucket) }
+        }
         let ids = Self.workoutHrDeviceIds(source: source, activeStrapId: deviceId,
                                           importedIds: importedReadIds)
         return await hrBuckets(deviceIds: ids, from: from, to: to, bucketSeconds: bucket)
@@ -3401,9 +3406,8 @@ final class Repository: ObservableObject {
     /// without a row keeps today's behaviour.
     func workoutZoneMinutes(from: Int, to: Int, zoneSet: HRZoneSet, source: String = "") async -> [Double]? {
         guard to > from else { return nil }
-        let ids = Self.workoutHrDeviceIds(source: source, activeStrapId: deviceId,
-                                          importedIds: importedReadIds)
-        let samples = await hrSamples(deviceIds: ids, from: from, to: to)
+        // Personal fork: chest strap first, as the chart and the saved figures.
+        let samples = await workoutHRReading(from: from, to: to, source: source, limit: 8000).samples
         guard !samples.isEmpty else { return nil }
         let tiz = HRZones.timeInZone(samples, zoneSet: zoneSet)
         let minutes = tiz.seconds.map { $0 / 60.0 }
@@ -3422,11 +3426,49 @@ final class Repository: ObservableObject {
         guard to > from, maxHR > 0 else { return nil }
         let readFrom = max(from, to - HeartRateRecovery.eligibilityLookbackSeconds)
         let readTo = to + 5 * 60 + HeartRateRecovery.measurementToleranceSeconds
-        let ids = Self.workoutHrDeviceIds(source: source, activeStrapId: deviceId,
-                                          importedIds: importedReadIds)
-        let samples = await hrSamples(deviceIds: ids, from: readFrom, to: readTo, limit: 2_000)
+        // Personal fork: chest strap first, as the chart and the saved figures.
+        let samples = await workoutHRReading(from: readFrom, to: readTo, source: source, limit: 2_000).samples
         return HeartRateRecovery.calculate(samples: samples, workoutStart: from, workoutEnd: to,
                                            maxHR: maxHR)
+    }
+
+    /// A workout window's heart rate with every paired chest strap's samples winning over the wrist, and the
+    /// devices behind it (personal fork; see `WorkoutHRMerge`). Applies to sessions recorded on this device
+    /// (manual and detected); an imported row reads the wrist ids it always did. `chestSamples` is 0 when no
+    /// chest strap recorded in the window, and the samples are then exactly the wrist read.
+    func workoutHRReading(from: Int, to: Int, source: String = "",
+                          limit: Int = 200_000) async -> (samples: [HRSample], sources: [WorkoutHRMerge.Source], chestSamples: Int) {
+        guard to > from, let store = await ensureStore() else { return ([], [], 0) }
+        let wristIds = Self.workoutHrDeviceIds(source: source, activeStrapId: deviceId, importedIds: importedReadIds)
+        let wrist = await hrSamples(deviceIds: wristIds, from: from, to: to, limit: limit)
+        let devices = (try? DeviceRegistryStore(dbQueue: store.registryWriter).all()) ?? []
+        var chest: [String: [HRSample]] = [:]
+        let onDevice = [.manual, .detected].contains(WorkoutSource.classify(source))
+        if onDevice {
+            for d in devices where WorkoutHRMerge.isChestStrap(d) {
+                let xs = (try? await store.hrSamples(deviceId: d.id, from: from, to: to, limit: limit)) ?? []
+                if !xs.isEmpty { chest[d.id] = xs }
+            }
+        }
+        let names = Dictionary(devices.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        let wristId = wristIds.first ?? deviceId
+        let allChest = chest.values.flatMap { $0 }
+        return (WorkoutHRMerge.merged(chest: allChest, wrist: wrist),
+                WorkoutHRMerge.sources(chest: chest, wristId: wristId, wrist: wrist, names: names),
+                allChest.count)
+    }
+
+    /// Row counts of every paired chest strap's HR in a window, so a workout rescore notices chest data
+    /// arriving or changing (personal fork). Empty when no chest strap recorded there.
+    func chestHRFingerprint(from: Int, to: Int) async -> String {
+        guard let store = await ensureStore() else { return "" }
+        let devices = (try? DeviceRegistryStore(dbQueue: store.registryWriter).all()) ?? []
+        var parts: [String] = []
+        for d in devices where WorkoutHRMerge.isChestStrap(d) {
+            let fp = (try? await store.hrFingerprint(deviceId: d.id, from: from, to: to)) ?? (count: 0, maxTs: 0)
+            if fp.count > 0 { parts.append("\(d.id):\(fp.count):\(fp.maxTs)") }
+        }
+        return parts.joined(separator: "|")
     }
 
     /// Apple Health daily aggregates (steps/energy/vo2/hr).
