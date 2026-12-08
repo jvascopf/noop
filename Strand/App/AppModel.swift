@@ -703,8 +703,11 @@ final class AppModel: ObservableObject {
             // path. Timestamp matches BLEManager.log()'s "HH:mm:ss" so the lines read consistently.
             straplog: { [weak self] line in
                 self?.live.append(log: "[\(AppModel.logTimeFormatter.string(from: Date()))] \(line)")
+                // Personal fork: strap lifecycle lines also go to the 30-day device event log.
+                if DeviceEventLog.isEvent(line) { DeviceEventLog.append(line) }
             },
             ouraNightBand: { [weak self] in self?.ouraNightBand() })   // item 27
+        coordinator.workoutActive = { [weak self] in self?.activeWorkout != nil }
         coordinator.start()
         self.deviceRegistry = registry
         // #1303: adoption re-points the strap onto its stable `whoop-<serial>` id inside BLEManager (which
@@ -891,6 +894,90 @@ final class AppModel: ObservableObject {
     /// name; callers that don't pick a sport get the catalogue default "Other", parity with Android's
     /// `startWorkout(sport:)`). The active card on Live then shows elapsed time, live HR and strain
     /// building; End scores + saves it under this sport. Confirms with a single buzz. (#519)
+    // MARK: Personal fork: heart rate lost during a workout
+
+    /// The running workout has had no heart rate for `workoutHRLossSeconds`.
+    @Published private(set) var workoutHRLost = false
+    /// No reading for this long, with the workout running, counts as lost. Long enough to ride out a strap
+    /// shifting on the chest, short enough to catch a strap that went out of range.
+    static let workoutHRLossSeconds: TimeInterval = 30
+    private static let workoutHRLossNotificationId = "workout-hr-lost"
+    private var workoutHRWatch: Timer?
+    private var lastWorkoutBeatAt = Date()
+    private var workoutHRAlarmArmedAt = Date.distantPast
+
+    /// Start watching the running workout's heart rate: a 5 s check while NOOP runs, and on iOS a notification
+    /// that fires unless a beat pushes it back. The notification is what still reaches a phone that has gone
+    /// to sleep, since a strap that stops sending is also what stops waking the app.
+    private func armWorkoutHRWatch() {
+        lastWorkoutBeatAt = Date()
+        workoutHRLost = false
+        workoutHRWatch?.invalidate()
+        workoutHRWatch = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkWorkoutHR() }
+        }
+        rearmWorkoutHRAlarm(force: true)
+    }
+
+    private func disarmWorkoutHRWatch() {
+        workoutHRWatch?.invalidate(); workoutHRWatch = nil
+        workoutHRLost = false
+        #if os(iOS)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.workoutHRLossNotificationId])
+        #endif
+    }
+
+    /// A beat arrived for the running workout.
+    private func noteWorkoutBeat() {
+        lastWorkoutBeatAt = Date()
+        if workoutHRLost {
+            workoutHRLost = false
+            let line = "Source: workout heart rate is back"
+            live.append(log: line); DeviceEventLog.append(line)
+        }
+        rearmWorkoutHRAlarm(force: false)
+    }
+
+    private func checkWorkoutHR() {
+        guard let w = activeWorkout else { disarmWorkoutHRWatch(); return }
+        guard !w.isPaused else { return }
+        guard !workoutHRLost, Date().timeIntervalSince(lastWorkoutBeatAt) >= Self.workoutHRLossSeconds else { return }
+        workoutHRLost = true
+        let line = "Source: workout heart rate lost (no reading for \(Int(Self.workoutHRLossSeconds)) s) from \(activeHRSourceName)"
+        live.append(log: line); DeviceEventLog.append(line)
+        #if os(iOS)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        #endif
+    }
+
+    /// Push the pending "heart rate lost" notification `workoutHRLossSeconds` past now. Re-armed at most every
+    /// 10 s, so a steady stream does not rewrite it every second.
+    private func rearmWorkoutHRAlarm(force: Bool) {
+        #if os(iOS)
+        guard let w = activeWorkout, !w.isPaused else { return }
+        let now = Date()
+        guard force || now.timeIntervalSince(workoutHRAlarmArmedAt) >= 10 else { return }
+        workoutHRAlarmArmedAt = now
+        let name = activeHRSourceName
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .authorized else { return }
+            let content = UNMutableNotificationContent()
+            content.title = String(localized: "Heart rate lost")
+            content.body = String(format: String(localized: "%@ stopped sending heart rate to your workout. Keep it on and near your phone."), name)
+            content.sound = .default
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Self.workoutHRLossSeconds + 10, repeats: false)
+            center.add(UNNotificationRequest(identifier: Self.workoutHRLossNotificationId, content: content, trigger: trigger))
+        }
+        #endif
+    }
+
+    /// The display name of the device the live heart rate comes from.
+    var activeHRSourceName: String {
+        guard let registry = deviceRegistry else { return "WHOOP" }
+        return registry.devices.first { $0.id == registry.activeDeviceId }?.displayName ?? "WHOOP"
+    }
+
     func startWorkout(sport: String = WorkoutCatalog.defaultSportName) {
         guard activeWorkout == nil else { return }
         lastWorkout = nil
@@ -898,6 +985,7 @@ final class AppModel: ObservableObject {
         let resolved = name.isEmpty ? WorkoutCatalog.defaultSportName : name
         let started = Date()
         activeWorkout = ActiveWorkout(start: started, sport: resolved)
+        armWorkoutHRWatch()
         // #524: arm GPS route recording for a distance-type sport (run / ride / walk / hike), mirroring
         // Android, which defaults GPS on for `isDistanceSport`. Manual-first / opt-in: only these sports
         // record a route, and the recorder still captures nothing unless the user grants When-In-Use
@@ -978,6 +1066,7 @@ final class AppModel: ObservableObject {
         w.pausedForPulseLoss = snap.pausedForPulseLoss ?? false
         w.completedPauses = snap.completedPauses ?? []
         activeWorkout = w
+        armWorkoutHRWatch()
 
         // Rebuild the transient GPS lifecycle flag as well as the durable workout value. Without this,
         // a distance workout restored after an OS kill resumes as a non-GPS workout: Resume never
@@ -1003,6 +1092,11 @@ final class AppModel: ObservableObject {
         w.pausedAt = max(w.start, date)
         w.pausedForPulseLoss = pulseLoss
         activeWorkout = w
+        // A paused workout expects no heart rate.
+        workoutHRLost = false
+        #if os(iOS)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [Self.workoutHRLossNotificationId])
+        #endif
         if activeWorkoutIsGps { gpsRecorder.pause(at: date) }
         persistActiveWorkout()
     }
@@ -1014,6 +1108,8 @@ final class AppModel: ObservableObject {
         w.pausedAt = nil
         w.pausedForPulseLoss = false
         activeWorkout = w
+        lastWorkoutBeatAt = date
+        rearmWorkoutHRAlarm(force: true)
         if activeWorkoutIsGps { gpsRecorder.resume() }
         persistActiveWorkout()
     }
@@ -1026,6 +1122,7 @@ final class AppModel: ObservableObject {
 
     private func clearActiveWorkout() {
         guard activeWorkout != nil else { return }
+        disarmWorkoutHRWatch()
         workoutSampleRevision &+= 1
         pendingWorkoutSample = nil
         activeWorkout = nil
@@ -1148,6 +1245,7 @@ final class AppModel: ObservableObject {
     /// Keep every accepted sample; score and encode immutable snapshots off the main actor.
     func captureWorkoutSample(at date: Date? = nil) {
         guard var w = activeWorkout, !w.isPaused, let hr = bpm else { return }
+        noteWorkoutBeat()
         let peakBefore = w.peakHr
         guard w.recordSample(HRSample(ts: Int((date ?? Date()).timeIntervalSince1970), bpm: hr)) else {
             if w.peakHr != peakBefore {

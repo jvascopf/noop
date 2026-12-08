@@ -99,6 +99,18 @@ final class SourceCoordinator: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var ouraSightingSubscription: AnyCancellable?
 
+    // MARK: - Personal fork: back to the WHOOP when the chest strap is gone
+
+    /// How long a chest strap may stay disconnected, with no workout running, before the WHOOP becomes the
+    /// active device again. A strap taken off after training otherwise left NOOP listening for it overnight
+    /// while the WHOOP back on the wrist went unsynced.
+    static let strapAbsenceRevertSeconds: TimeInterval = 10 * 60
+    /// Whether a live workout is running; set by the app model. A strap that drops mid-workout is waited
+    /// for, not replaced.
+    var workoutActive: () -> Bool = { false }
+    private var revertTimer: Timer?
+    private var strapConnectedSubscription: AnyCancellable?
+
     // MARK: - Init
 
     /// - Parameters:
@@ -151,6 +163,50 @@ final class SourceCoordinator: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] uuid in self?.connectedPeripheralChanged(to: uuid) }
             .store(in: &cancellables)
+
+        strapConnectedSubscription = live.$connected
+            .removeDuplicates()
+            .sink { [weak self] connected in self?.strapConnectionChanged(connected) }
+    }
+
+    /// Arm the revert while a chest strap is the active source and its link is down; disarm it when the link
+    /// is up or the strap is no longer the source.
+    private func strapConnectionChanged(_ connected: Bool) {
+        guard onStrap, let strapId = activeStrapId, sourceKind(for: strapId) == .liveBLE else {
+            revertTimer?.invalidate(); revertTimer = nil
+            return
+        }
+        if connected {
+            revertTimer?.invalidate(); revertTimer = nil
+        } else if revertTimer == nil {
+            armRevert(after: Self.strapAbsenceRevertSeconds)
+        }
+    }
+
+    private func armRevert(after seconds: TimeInterval) {
+        revertTimer?.invalidate()
+        revertTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.revertToWhoopIfStrapGone() }
+        }
+    }
+
+    private func revertToWhoopIfStrapGone() {
+        revertTimer = nil
+        guard onStrap, !live.connected, let strapId = activeStrapId else { return }
+        if workoutActive() {
+            // Mid-workout: keep waiting for the strap, and look again in a minute.
+            armRevert(after: 60)
+            return
+        }
+        guard let whoop = Self.revertTarget(devices: registry.devices) else { return }
+        straplog("Source: \(strapId) disconnected for \(Int(Self.strapAbsenceRevertSeconds / 60)) min with no workout running — switching back to \(whoop.id)")
+        registry.setActive(whoop.id)
+    }
+
+    /// The WHOOP to return to: the most recently seen one that is not archived.
+    static func revertTarget(devices: [PairedDevice]) -> PairedDevice? {
+        devices.filter { $0.brand.caseInsensitiveCompare("WHOOP") == .orderedSame && $0.status != .archived }
+            .max { $0.lastSeenAt < $1.lastSeenAt }
     }
 
     // MARK: - Transitions
@@ -165,6 +221,8 @@ final class SourceCoordinator: ObservableObject {
     ///   • WHOOP active after a strap → stop the strap source + resume WHOOP.
     ///   • A generic strap → pause WHOOP + (re)start `StandardHRSource` for that strap's id.
     func activeDeviceChanged(to id: String) {
+        straplog("Source: active device is now \(id)")
+        revertTimer?.invalidate(); revertTimer = nil
         // #2208: publish whose device this is BEFORE any branch returns. Readouts that show the strap's
         // charge need it to know the number is not the active device's, and the Apple Watch path below
         // short-circuits, so setting it inside the WHOOP/strap split would leave a watch reading `true`.
@@ -185,6 +243,8 @@ final class SourceCoordinator: ObservableObject {
         } else {
             switchToStrap(id: id)
         }
+        // A strap chosen but never connected must also count toward the revert.
+        strapConnectionChanged(live.connected)
     }
 
     /// Active device is the Apple Watch (a `.liveAppleWatch` HealthKit pseudo-device). It has no BLE

@@ -43,9 +43,37 @@ struct LiveWorkoutView: View {
     private var zoneSet: HRZoneSet { model.profile.hrZoneSet }
     private var zone: Int { model.bpm.map { zoneSet.zoneNumber(forBPM: Double($0)) } ?? 0 }
 
+    /// Shown while the running workout has had no heart rate for `AppModel.workoutHRLossSeconds`.
+    private var hrLostBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "heart.slash.fill")
+                .foregroundStyle(StrandPalette.statusWarning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Heart rate lost")
+                    .font(StrandFont.headline)
+                    .foregroundStyle(StrandPalette.textPrimary)
+                Text(String(format: String(localized: "%@ stopped sending heart rate to your workout. Keep it on and near your phone."),
+                            model.activeHRSourceName))
+                    .font(StrandFont.footnote)
+                    .foregroundStyle(StrandPalette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(StrandPalette.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(StrandPalette.statusWarning, lineWidth: 1))
+        .accessibilityElement(children: .combine)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
+                // Personal fork: the strap stopped sending heart rate; say so before anything else.
+                if model.workoutHRLost {
+                    hrLostBanner
+                }
                 let cards: [AnyView] = [
                     AnyView(header),
                     AnyView(timeBlock),

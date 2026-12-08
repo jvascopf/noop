@@ -121,6 +121,10 @@ public final class StandardHRSource: NSObject, ObservableObject {
     private var peripheral: CBPeripheral?
     /// A peripheral asked to connect before `centralManagerDidUpdateState` reported `.poweredOn`.
     private var pendingConnectID: UUID?
+    /// The strap this source was asked to connect and not yet stopped (personal fork). A link that drops
+    /// while it is set is re-requested, so a strap that went out of range reconnects on its own when it
+    /// comes back instead of staying gone for the rest of the workout.
+    private var wantedID: UUID?
     /// Peripherals retained by identifier so a chosen one survives until connection.
     private var seenPeripherals: [UUID: CBPeripheral] = [:]
 
@@ -187,6 +191,7 @@ public final class StandardHRSource: NSObject, ObservableObject {
     /// Connect to the chosen discovered strap and start streaming its HR.
     public func connect(_ id: UUID) {
         stopScan()
+        wantedID = id
         // Before the radio is up a retrieve answers nothing even for a strap this device has been bonded
         // to for weeks, and the branch below would read that as "never seen" and arm a scan (#2433).
         // Park the intent instead: `centralManagerDidUpdateState` asks again once the answer means
@@ -219,6 +224,7 @@ public final class StandardHRSource: NSObject, ObservableObject {
     public func stop() {
         stopScan()
         pendingConnectID = nil
+        wantedID = nil
         if let p = peripheral {
             central.cancelPeripheralConnection(p)
         }
@@ -394,6 +400,14 @@ extension StandardHRSource: @preconcurrency CBCentralManagerDelegate {
         live.connected = false
         if self.peripheral?.identifier == peripheral.identifier {
             self.peripheral = nil
+        }
+        // Personal fork: still wanted, so ask again. A CoreBluetooth connect request does not time out: it
+        // completes when the strap is back in range, in the background too.
+        if wantedID == peripheral.identifier, central.state == .poweredOn {
+            self.peripheral = peripheral
+            peripheral.delegate = self
+            log("HR-strap: reconnecting — pending until the strap is back in range")
+            central.connect(peripheral, options: nil)
         }
     }
 }

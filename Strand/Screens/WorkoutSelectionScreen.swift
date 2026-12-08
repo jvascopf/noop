@@ -1,5 +1,6 @@
 import SwiftUI
 import StrandDesign
+import WhoopStore
 
 // MARK: - Workout selection browser
 //
@@ -14,10 +15,14 @@ struct StartWorkoutSheet: View {
     private let heading: String
     private let explainer: String
     private let actionVerb: String
+    /// When set, the sheet offers the heart-rate source for the session (personal fork).
+    private let hrRegistry: DeviceRegistry?
 
     init(title: String? = nil, subtitle: String? = nil, actionVerb: String? = nil,
+         hrRegistry: DeviceRegistry? = nil,
          onStart: @escaping (_ sport: String) -> Void) {
         self.onStart = onStart
+        self.hrRegistry = hrRegistry
         self.heading = title ?? String(localized: "Choose a workout")
         self.explainer = subtitle
             ?? String(localized: "Pick an activity to begin recording heart rate, effort, peak, and average.")
@@ -26,7 +31,59 @@ struct StartWorkoutSheet: View {
 
     var body: some View {
         WorkoutSelectionScreen(heading: heading, explainer: explainer, actionVerb: actionVerb,
-                               onStart: onStart)
+                               hrRegistry: hrRegistry, onStart: onStart)
+    }
+}
+
+// MARK: - Heart-rate source (personal fork)
+
+/// "Heart rate from WHOOP 4.0 ▾" at the top of the start sheet: switch to a chest strap for this session
+/// without going to Devices. Shown only when there is more than one live heart-rate device to choose from.
+/// NOOP returns to the WHOOP on its own once the strap has been off for a while (see `SourceCoordinator`).
+struct WorkoutHRSourcePicker: View {
+    @ObservedObject var registry: DeviceRegistry
+
+    /// The WHOOPs and chest straps that can feed a live workout.
+    static func options(_ devices: [PairedDevice]) -> [PairedDevice] {
+        devices.filter {
+            $0.status != .archived
+                && ($0.brand.caseInsensitiveCompare("WHOOP") == .orderedSame || WorkoutHRMerge.isChestStrap($0))
+        }
+    }
+
+    var body: some View {
+        let options = Self.options(registry.devices)
+        if options.count > 1 {
+            Menu {
+                ForEach(options, id: \.id) { device in
+                    Button {
+                        registry.setActive(device.id)
+                    } label: {
+                        if device.id == registry.activeDeviceId {
+                            Label(device.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(device.displayName)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "heart.fill").foregroundStyle(StrandPalette.metricRose)
+                    Text(String(format: String(localized: "Heart rate from %@"),
+                                options.first { $0.id == registry.activeDeviceId }?.displayName ?? "WHOOP"))
+                        .font(StrandFont.subhead)
+                        .foregroundStyle(StrandPalette.textPrimary)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(StrandPalette.textTertiary)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(StrandPalette.surfaceInset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 
@@ -36,6 +93,7 @@ struct WorkoutSelectionScreen: View {
     let heading: String
     let explainer: String
     let actionVerb: String
+    var hrRegistry: DeviceRegistry? = nil
     let onStart: (_ sport: String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -54,6 +112,9 @@ struct WorkoutSelectionScreen: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: NoopMetrics.space5) {
                     headerCopy
+                    if let hrRegistry {
+                        WorkoutHRSourcePicker(registry: hrRegistry)
+                    }
                     WorkoutSearchField(query: $query, isFocused: $searchFocused)
                         .padding(.top, NoopMetrics.space1)
 
