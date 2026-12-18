@@ -111,18 +111,18 @@ final class SourceCoordinator: ObservableObject {
     static let strapAbsenceRevertSeconds: TimeInterval = 20
     /// How long a strap chosen but not yet connected is waited for, so picking it before putting it on works.
     static let strapFirstConnectGraceSeconds: TimeInterval = 3 * 60
-    /// When the streaming strap dropped, persisted so a relaunch or a later foreground still knows how long
-    /// it has been gone.
+    /// Since when the active strap has been without a link (dropped, or chosen and not yet connected),
+    /// persisted so a relaunch or a later foreground still knows how long it has been gone. In memory, every
+    /// launch restarted the wait, and a phone opened twice in three minutes never switched back (18 Dec).
     static let strapDownSinceKey = "noop.strapDownSince"
     /// Whether a live workout is running; set by the app model. A strap that drops mid-workout is waited
     /// for, not replaced.
     var workoutActive: () -> Bool = { false }
     private var revertTimer: Timer?
     private var strapConnectedSubscription: AnyCancellable?
-    /// Whether the active strap has connected since it was chosen.
+    /// Whether the active strap has connected since it was chosen in this process: a strap that was
+    /// streaming gets the short wait, one not yet seen the first-connect grace.
     private var strapConnectedOnce = false
-    /// When the active strap was chosen, for the first-connect grace.
-    private var strapChosenAt = Date()
     #if os(iOS)
     private var revertBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     #endif
@@ -183,6 +183,9 @@ final class SourceCoordinator: ObservableObject {
         strapConnectedSubscription = live.$connected
             .removeDuplicates()
             .sink { [weak self] connected in self?.strapConnectionChanged(connected) }
+        registry.$devices
+            .sink { [weak self] _ in Task { @MainActor in self?.evaluateStrapRevert() } }
+            .store(in: &cancellables)
     }
 
     /// Note the strap link going up or down, then decide.
@@ -190,9 +193,13 @@ final class SourceCoordinator: ObservableObject {
         if onStrap, connected {
             strapConnectedOnce = true
             UserDefaults.standard.removeObject(forKey: Self.strapDownSinceKey)
-        } else if onStrap, !connected, strapConnectedOnce,
-                  UserDefaults.standard.object(forKey: Self.strapDownSinceKey) == nil {
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.strapDownSinceKey)
+        } else if onStrap, !connected {
+            if strapConnectedOnce {
+                // A fresh drop of a strap that was streaming: the short wait counts from now.
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.strapDownSinceKey)
+            } else if UserDefaults.standard.object(forKey: Self.strapDownSinceKey) == nil {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.strapDownSinceKey)
+            }
         }
         evaluateStrapRevert()
     }
@@ -211,16 +218,25 @@ final class SourceCoordinator: ObservableObject {
             armRevert(after: 60)
             return
         }
-        let wait: TimeInterval
-        let downSince = UserDefaults.standard.object(forKey: Self.strapDownSinceKey) as? Double
-        if let downSince {
-            wait = Self.strapAbsenceRevertSeconds - (now.timeIntervalSince1970 - downSince)
+        let downSince: Double
+        if let stored = UserDefaults.standard.object(forKey: Self.strapDownSinceKey) as? Double {
+            downSince = stored
         } else {
-            wait = Self.strapFirstConnectGraceSeconds - now.timeIntervalSince(strapChosenAt)
+            downSince = now.timeIntervalSince1970
+            UserDefaults.standard.set(downSince, forKey: Self.strapDownSinceKey)
         }
-        guard wait <= 0 else { armRevert(after: wait); return }
-        guard let whoop = Self.revertTarget(devices: registry.devices) else { cancelRevertTimer(); return }
-        let gone = Int(downSince.map { now.timeIntervalSince1970 - $0 } ?? now.timeIntervalSince(strapChosenAt))
+        let limit = strapConnectedOnce ? Self.strapAbsenceRevertSeconds : Self.strapFirstConnectGraceSeconds
+        let wait = limit - (now.timeIntervalSince1970 - downSince)
+        guard wait <= 0 else {
+            if revertTimer == nil {
+                straplog("Source: \(strapId) has no link — switching back to the WHOOP in \(Int(wait.rounded(.up))) s unless it connects")
+            }
+            armRevert(after: wait)
+            return
+        }
+        // At launch the registry may not have loaded its devices yet: look again shortly rather than give up.
+        guard let whoop = Self.revertTarget(devices: registry.devices) else { armRevert(after: 30); return }
+        let gone = Int(now.timeIntervalSince1970 - downSince)
         cancelRevertTimer()
         UserDefaults.standard.removeObject(forKey: Self.strapDownSinceKey)
         straplog("Source: \(strapId) disconnected for \(gone) s with no workout running — switching back to \(whoop.id)")
@@ -404,7 +420,6 @@ final class SourceCoordinator: ObservableObject {
         activeStrapId = id
         onStrap = true
         strapConnectedOnce = false
-        strapChosenAt = Date()
     }
 
     /// Build the isolated `LiveHRSource` for a device id from its registered `sourceKind` — the ONE place
