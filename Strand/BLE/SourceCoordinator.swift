@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if os(iOS)
+import UIKit
+#endif
 import WhoopStore
 import StrandAnalytics
 import OuraProtocol
@@ -101,15 +104,28 @@ final class SourceCoordinator: ObservableObject {
 
     // MARK: - Personal fork: back to the WHOOP when the chest strap is gone
 
-    /// How long a chest strap may stay disconnected, with no workout running, before the WHOOP becomes the
-    /// active device again. A strap taken off after training otherwise left NOOP listening for it overnight
-    /// while the WHOOP back on the wrist went unsynced.
-    static let strapAbsenceRevertSeconds: TimeInterval = 10 * 60
+    /// Outside a workout, how long a chest strap that was streaming may stay disconnected before the WHOOP
+    /// becomes the active device again. Short on purpose: a disconnect wakes NOOP in the background for only a
+    /// few seconds, and a ten-minute timer armed by a strap taken off after a run never fired while the phone
+    /// slept, so the WHOOP back on the wrist went unsynced all night (17 Dec). Kept alive with a background task.
+    static let strapAbsenceRevertSeconds: TimeInterval = 20
+    /// How long a strap chosen but not yet connected is waited for, so picking it before putting it on works.
+    static let strapFirstConnectGraceSeconds: TimeInterval = 3 * 60
+    /// When the streaming strap dropped, persisted so a relaunch or a later foreground still knows how long
+    /// it has been gone.
+    static let strapDownSinceKey = "noop.strapDownSince"
     /// Whether a live workout is running; set by the app model. A strap that drops mid-workout is waited
     /// for, not replaced.
     var workoutActive: () -> Bool = { false }
     private var revertTimer: Timer?
     private var strapConnectedSubscription: AnyCancellable?
+    /// Whether the active strap has connected since it was chosen.
+    private var strapConnectedOnce = false
+    /// When the active strap was chosen, for the first-connect grace.
+    private var strapChosenAt = Date()
+    #if os(iOS)
+    private var revertBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    #endif
 
     // MARK: - Init
 
@@ -169,39 +185,77 @@ final class SourceCoordinator: ObservableObject {
             .sink { [weak self] connected in self?.strapConnectionChanged(connected) }
     }
 
-    /// Arm the revert while a chest strap is the active source and its link is down; disarm it when the link
-    /// is up or the strap is no longer the source.
+    /// Note the strap link going up or down, then decide.
     private func strapConnectionChanged(_ connected: Bool) {
-        guard onStrap, let strapId = activeStrapId, sourceKind(for: strapId) == .liveBLE else {
-            revertTimer?.invalidate(); revertTimer = nil
+        if onStrap, connected {
+            strapConnectedOnce = true
+            UserDefaults.standard.removeObject(forKey: Self.strapDownSinceKey)
+        } else if onStrap, !connected, strapConnectedOnce,
+                  UserDefaults.standard.object(forKey: Self.strapDownSinceKey) == nil {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.strapDownSinceKey)
+        }
+        evaluateStrapRevert()
+    }
+
+    /// Switch back to the WHOOP if the chest strap is the active source, is disconnected, no workout is
+    /// running, and it has been gone long enough; otherwise wait for the rest of that time. Called on every
+    /// link change and also when NOOP comes to the foreground, launches, or a workout ends, because a
+    /// suspended app gets no timer.
+    func evaluateStrapRevert(now: Date = Date()) {
+        guard onStrap, let strapId = activeStrapId, sourceKind(for: strapId) == .liveBLE, !live.connected else {
+            cancelRevertTimer()
+            if !onStrap { UserDefaults.standard.removeObject(forKey: Self.strapDownSinceKey) }
             return
         }
-        if connected {
-            revertTimer?.invalidate(); revertTimer = nil
-        } else if revertTimer == nil {
-            armRevert(after: Self.strapAbsenceRevertSeconds)
+        if workoutActive() {
+            armRevert(after: 60)
+            return
         }
+        let wait: TimeInterval
+        let downSince = UserDefaults.standard.object(forKey: Self.strapDownSinceKey) as? Double
+        if let downSince {
+            wait = Self.strapAbsenceRevertSeconds - (now.timeIntervalSince1970 - downSince)
+        } else {
+            wait = Self.strapFirstConnectGraceSeconds - now.timeIntervalSince(strapChosenAt)
+        }
+        guard wait <= 0 else { armRevert(after: wait); return }
+        guard let whoop = Self.revertTarget(devices: registry.devices) else { cancelRevertTimer(); return }
+        let gone = Int(downSince.map { now.timeIntervalSince1970 - $0 } ?? now.timeIntervalSince(strapChosenAt))
+        cancelRevertTimer()
+        UserDefaults.standard.removeObject(forKey: Self.strapDownSinceKey)
+        straplog("Source: \(strapId) disconnected for \(gone) s with no workout running — switching back to \(whoop.id)")
+        registry.setActive(whoop.id)
     }
 
     private func armRevert(after seconds: TimeInterval) {
         revertTimer?.invalidate()
-        revertTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.revertToWhoopIfStrapGone() }
+        revertTimer = Timer.scheduledTimer(withTimeInterval: max(1, seconds), repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.evaluateStrapRevert() }
         }
+        #if os(iOS)
+        // Ask for the few extra seconds the short wait needs when the disconnect woke NOOP in the background.
+        if revertBackgroundTask == .invalid {
+            revertBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "strap-revert") { [weak self] in
+                Task { @MainActor in self?.endRevertBackgroundTask() }
+            }
+        }
+        #endif
     }
 
-    private func revertToWhoopIfStrapGone() {
-        revertTimer = nil
-        guard onStrap, !live.connected, let strapId = activeStrapId else { return }
-        if workoutActive() {
-            // Mid-workout: keep waiting for the strap, and look again in a minute.
-            armRevert(after: 60)
-            return
-        }
-        guard let whoop = Self.revertTarget(devices: registry.devices) else { return }
-        straplog("Source: \(strapId) disconnected for \(Int(Self.strapAbsenceRevertSeconds / 60)) min with no workout running — switching back to \(whoop.id)")
-        registry.setActive(whoop.id)
+    private func cancelRevertTimer() {
+        revertTimer?.invalidate(); revertTimer = nil
+        #if os(iOS)
+        endRevertBackgroundTask()
+        #endif
     }
+
+    #if os(iOS)
+    private func endRevertBackgroundTask() {
+        guard revertBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(revertBackgroundTask)
+        revertBackgroundTask = .invalid
+    }
+    #endif
 
     /// The WHOOP to return to: the most recently seen one that is not archived.
     static func revertTarget(devices: [PairedDevice]) -> PairedDevice? {
@@ -222,7 +276,7 @@ final class SourceCoordinator: ObservableObject {
     ///   • A generic strap → pause WHOOP + (re)start `StandardHRSource` for that strap's id.
     func activeDeviceChanged(to id: String) {
         straplog("Source: active device is now \(id)")
-        revertTimer?.invalidate(); revertTimer = nil
+        cancelRevertTimer()
         // #2208: publish whose device this is BEFORE any branch returns. Readouts that show the strap's
         // charge need it to know the number is not the active device's, and the Apple Watch path below
         // short-circuits, so setting it inside the WHOOP/strap split would leave a watch reading `true`.
@@ -349,6 +403,8 @@ final class SourceCoordinator: ObservableObject {
         activeSource = source
         activeStrapId = id
         onStrap = true
+        strapConnectedOnce = false
+        strapChosenAt = Date()
     }
 
     /// Build the isolated `LiveHRSource` for a device id from its registered `sourceKind` — the ONE place

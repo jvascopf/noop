@@ -905,6 +905,7 @@ final class AppModel: ObservableObject {
     private var workoutHRWatch: Timer?
     private var lastWorkoutBeatAt = Date()
     private var workoutHRAlarmArmedAt = Date.distantPast
+    private var workoutHRAlarmLoggedAt = Date.distantPast
 
     /// Start watching the running workout's heart rate: a 5 s check while NOOP runs, and on iOS a notification
     /// that fires unless a beat pushes it back. The notification is what still reaches a phone that has gone
@@ -929,6 +930,13 @@ final class AppModel: ObservableObject {
 
     /// A beat arrived for the running workout.
     private func noteWorkoutBeat() {
+        // A gap long enough to matter goes to the device event log, so a "heart rate lost" notification can
+        // later be matched against what actually arrived.
+        let gap = Date().timeIntervalSince(lastWorkoutBeatAt)
+        if gap >= 15 {
+            let line = "Source: workout heart rate gap of \(Int(gap)) s from \(activeHRSourceName)"
+            live.append(log: line); DeviceEventLog.append(line)
+        }
         lastWorkoutBeatAt = Date()
         if workoutHRLost {
             workoutHRLost = false
@@ -957,6 +965,12 @@ final class AppModel: ObservableObject {
         guard let w = activeWorkout, !w.isPaused else { return }
         let now = Date()
         guard force || now.timeIntervalSince(workoutHRAlarmArmedAt) >= 10 else { return }
+        // Once a minute, say how far the notification now sits, so a notification that fired while beats
+        // were still arriving shows in the strap log as a re-arm that stopped.
+        if now.timeIntervalSince(workoutHRAlarmLoggedAt) >= 60 {
+            workoutHRAlarmLoggedAt = now
+            live.append(log: AppModel.stamped("workout HR alarm pushed back to +\(Int(Self.workoutHRLossSeconds + 10)) s"))
+        }
         workoutHRAlarmArmedAt = now
         let name = activeHRSourceName
         let center = UNUserNotificationCenter.current()
@@ -1123,6 +1137,10 @@ final class AppModel: ObservableObject {
     private func clearActiveWorkout() {
         guard activeWorkout != nil else { return }
         disarmWorkoutHRWatch()
+        defer {
+            // The workout that kept a dropped chest strap waited for is over: decide now.
+            Task { @MainActor [weak self] in self?.sourceCoordinator?.evaluateStrapRevert() }
+        }
         workoutSampleRevision &+= 1
         pendingWorkoutSample = nil
         activeWorkout = nil
