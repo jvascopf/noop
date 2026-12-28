@@ -211,10 +211,25 @@ enum DataBackup {
     /// archive really is torn, because opening one only reads the central directory a complete ZIP has.
     static func verifyWrittenBackup(at url: URL) -> BackupWriteVerdict {
         guard FileManager.default.isReadableFile(atPath: url.path) else { return .unverifiable }
+        // Personal fork: a file cut off mid-write has no end record, and `Archive` reads all of it backwards to
+        // find that out (most of a minute for 300 MB on a phone). The record can only sit in the last 64 KB.
+        if hasZipEndRecord(at: url) == false { return .torn }
         guard let written = try? Archive(url: url, accessMode: .read),
               let dbEntry = written.first(where: { ($0.path as NSString).lastPathComponent == backupEntryName }),
               dbEntry.uncompressedSize >= minimumBackupEntryBytes else { return .torn }
         return .intact
+    }
+
+    /// Whether the ZIP end-of-central-directory signature is where the format allows it: within the last
+    /// 22 bytes plus a comment of at most 65,535. Nil when the file could not be read, which proves nothing.
+    static func hasZipEndRecord(at url: URL) -> Bool? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd() else { return nil }
+        let window = min(size, 22 + 65_535)
+        guard (try? handle.seek(toOffset: size - window)) != nil,
+              let tail = try? handle.read(upToCount: Int(window)), tail.count == Int(window) else { return nil }
+        return tail.range(of: Data([0x50, 0x4B, 0x05, 0x06]), options: .backwards) != nil
     }
 
     /// Convenience over `verifyWrittenBackup(at:)` for callers that only care whether it passed.
