@@ -33,6 +33,16 @@ enum StoreCompaction {
         ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
+    /// Free space on the volume holding `directory`; 0 when it cannot be read, which refuses the rewrite.
+    private static func availableBytes(at directory: URL) -> Int64 {
+        #if os(watchOS)
+        return Int64((try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity ?? 0)
+        #else
+        return (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage ?? 0
+        #endif
+    }
+
     static func removeStaging(for path: String) {
         for suffix in ["", "-journal", "-wal", "-shm"] {
             try? FileManager.default.removeItem(atPath: stagingPath(path) + suffix)
@@ -56,9 +66,7 @@ enum StoreCompaction {
         let staging = stagingPath(path)
         removeStaging(for: path)
         let before = fileSize(path)
-        let free = freeBytes ?? ((try? URL(fileURLWithPath: path).deletingLastPathComponent()
-            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? 0)
+        let free = freeBytes ?? availableBytes(at: URL(fileURLWithPath: path).deletingLastPathComponent())
         guard free > before + 200_000_000 else {
             throw Failure(description: "needs \(before / 1_000_000 + 200) MB free, has \(free / 1_000_000)")
         }
