@@ -66,6 +66,13 @@ enum BackupSync {
 
     static func isSnapshot(_ name: String) -> Bool { snapshotTimeMs(name) != nil }
 
+    /// Added to a snapshot's name while it is being written, so it is neither listed nor counted (personal fork).
+    static let stagingExtension = "partial"
+    static func isStagingFile(_ name: String) -> Bool {
+        let ext = "." + stagingExtension
+        return name.hasSuffix(ext) && isSnapshot(String(name.dropLast(ext.count)))
+    }
+
     /// Any `.noopbak` file, whatever it's named. The RESTORE list uses this (not `isSnapshot`) so a
     /// hand-named backup like `noop-backup-2026-06-30.noopbak` still shows (#852). Case-insensitive on
     /// the extension so `.NOOPBAK` copied off another device still counts. Prune/latest stay strict on
@@ -306,7 +313,16 @@ enum FolderBackup {
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
 
         let nowMs = Int(Date().timeIntervalSince1970 * 1000.0)
-        let dest = folder.appendingPathComponent(BackupSync.snapshotName(nowMs))
+        // Personal fork: written under a staging name and renamed once verified. Written straight to its final
+        // name, a backup the system interrupted stayed behind looking like a real one (six of them, 1.5 GB, on
+        // 18 Dec). Staging files an earlier run left are removed first.
+        let final = folder.appendingPathComponent(BackupSync.snapshotName(nowMs))
+        let dest = final.appendingPathExtension(BackupSync.stagingExtension)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        where BackupSync.isStagingFile(name) {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+        removeTornSnapshots(in: folder)
         // #1807: an oversize write still WROTE the file, so it is a success here. The folder sync has
         // nowhere to surface a warning and must not report failure for a backup that exists — the
         // interactive export is where the user is told, because that is where they can act on it.
@@ -324,10 +340,25 @@ enum FolderBackup {
             try? FileManager.default.removeItem(at: dest)
             return false
         }
+        do { try FileManager.default.moveItem(at: dest, to: final) } catch {
+            try? FileManager.default.removeItem(at: dest)
+            return false
+        }
 
         UserDefaults.standard.set(nowMs, forKey: lastKey)
         prune(in: folder)
         return true
+    }
+
+    /// Delete snapshots that were cut off while being written (personal fork). They cannot be restored, and
+    /// counted by `prune` they pushed good backups out. One that cannot be read (still in iCloud, say) says
+    /// nothing about its content and is left alone.
+    static func removeTornSnapshots(in folder: URL) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        where BackupSync.isSnapshot(name) {
+            let url = folder.appendingPathComponent(name)
+            if DataBackup.verifyWrittenBackup(at: url) == .torn { try? FileManager.default.removeItem(at: url) }
+        }
     }
 
     /// Best-effort retention: delete snapshots beyond `keepCount`. Listing failures are ignored, and

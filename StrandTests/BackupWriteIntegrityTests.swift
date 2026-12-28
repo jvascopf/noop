@@ -115,4 +115,21 @@ final class BackupWriteIntegrityTests: XCTestCase {
         XCTAssertTrue(DataBackup.writtenBackupIsIntact(at: good))
         XCTAssertFalse(DataBackup.writtenBackupIsIntact(at: tmp.appendingPathComponent("absent.noopbak")))
     }
+
+    /// Personal fork: only the cut-off snapshot goes; the good one and files NOOP did not name stay.
+    func testOnlyTornSnapshotsAreRemoved() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("torn-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let db = dir.appendingPathComponent("source.sqlite")
+        try Data((0..<200_000).map { _ in UInt8.random(in: 0...255) }).write(to: db)
+        let good = BackupSync.snapshotName(1_797_026_373_000), torn = BackupSync.snapshotName(1_797_126_373_000)
+        try DataBackup.writeBackupForTesting(databaseAt: db, to: dir.appendingPathComponent(good))
+        let half = try Data(contentsOf: dir.appendingPathComponent(good)).prefix(90_000)
+        try half.write(to: dir.appendingPathComponent(torn))
+        try half.write(to: dir.appendingPathComponent("my own.noopbak"))
+        FolderBackup.removeTornSnapshots(in: dir)
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: dir.path)), [good, "my own.noopbak", "source.sqlite"])
+    }
 }

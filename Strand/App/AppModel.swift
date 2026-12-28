@@ -277,7 +277,40 @@ final class AppModel: ObservableObject {
     /// Daily re-arm timer for the single-instant firmware smart alarm (see scheduleDailySmartAlarmRearm).
     private var smartAlarmRearmTimer: Timer?
 
+    /// Let the first store open of a foreground launch compact a large database (personal fork; see
+    /// `WhoopStore.compactionAllowed`). The screen is kept awake meanwhile, and the result goes to the 30-day
+    /// device event log. After three attempts that never finished, it stops trying.
+    private static func allowStoreCompaction() {
+        let attemptsKey = "noop.storeCompactionAttempts"
+        WhoopStore.compactionAllowed = {
+            guard UserDefaults.standard.integer(forKey: attemptsKey) < 3 else { return false }
+            #if os(iOS)
+            return await MainActor.run { UIApplication.shared.applicationState != .background }
+            #else
+            return true
+            #endif
+        }
+        WhoopStore.compactionObserver = { event in
+            let running: Bool
+            switch event {
+            case .started:
+                running = true
+                UserDefaults.standard.set(UserDefaults.standard.integer(forKey: attemptsKey) + 1, forKey: attemptsKey)
+                DeviceEventLog.append("Store: compacting the database")
+            case .finished(let result):
+                running = false
+                DeviceEventLog.append("Store: \(result)")
+            }
+            #if os(iOS)
+            Task { @MainActor in UIApplication.shared.isIdleTimerDisabled = running }
+            #else
+            _ = running
+            #endif
+        }
+    }
+
     init() {
+        Self.allowStoreCompaction()
         let live = LiveState()
         self.live = live
         // SEED every subsystem with the same id (`deviceId`, "my-whoop" at launch). The store/registry

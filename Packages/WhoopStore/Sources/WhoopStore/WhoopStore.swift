@@ -31,7 +31,12 @@ public enum WhoopStoreInfo {
 private actor StoreOpenGate {
     static let shared = StoreOpenGate()
 
-    func openAndMigrate(path: String, configuration config: Configuration) throws -> DatabasePool {
+    /// Files this process has already handed a connection to. Compaction replaces the file, so it may only
+    /// run ahead of the first of them.
+    private var openedPaths: Set<String> = []
+
+    func openAndMigrate(path: String, configuration config: Configuration,
+                        mayCompact: Bool) throws -> DatabasePool {
         // Self-heal a foreign DB left in place by a bad cross-platform restore (#222): an Android
         // (Room) backup that slipped past the import guard replaces our file with one that has our
         // data tables but NO `grdb_migrations` bookkeeping. The migrator then thinks nothing is
@@ -39,9 +44,23 @@ private actor StoreOpenGate {
         // store never bootstraps. Quarantine such a file BEFORE opening so we start fresh instead of
         // looping forever. (A normal GRDB backup carries grdb_migrations and is left untouched.)
         WhoopStore.quarantineIncompatibleDatabase(at: path)
+        let isFirstOpen = openedPaths.insert(path).inserted
+        if isFirstOpen { StoreCompaction.removeStaging(for: path) }
         let pool = try DatabasePool(path: path, configuration: config)
         try WhoopStore.makeMigrator().migrate(pool)
-        return pool
+        guard isFirstOpen, mayCompact, StoreCompaction.fileSize(path) >= StoreCompaction.minimumBytes,
+              try !pool.read({ try StoreCompaction.pendingTables($0) }).isEmpty else { return pool }
+        WhoopStore.compactionObserver?(.started)
+        do {
+            try pool.writeWithoutTransaction { _ = try Row.fetchOne($0, sql: "PRAGMA wal_checkpoint(TRUNCATE)") }
+            try pool.close()
+            let o = try StoreCompaction.run(path: path)
+            WhoopStore.compactionObserver?(.finished(
+                "compacted \(o.bytesBefore / 1_000_000) MB to \(o.bytesAfter / 1_000_000) MB in \(Int(o.seconds)) s"))
+        } catch {
+            WhoopStore.compactionObserver?(.finished("compaction failed, original kept: \(error)"))
+        }
+        return try DatabasePool(path: path, configuration: config)
     }
 }
 
@@ -58,6 +77,14 @@ private actor StoreOpenGate {
 /// caller's (main) thread; what changed is read/write CONCURRENCY at the SQLite layer, not the
 /// data or the query results.
 public actor WhoopStore {
+
+    /// Whether the first open of a large store may first rewrite it into the compact layout
+    /// (`StoreCompaction`, personal fork). Set by the app at launch, which says no in the background, where the
+    /// system could end the process partway; nil (tests, tools) means never.
+    public static var compactionAllowed: (@Sendable () async -> Bool)?
+    public enum CompactionEvent: Sendable { case started, finished(String) }
+    /// Told when a compaction starts and how it ended.
+    public static var compactionObserver: (@Sendable (CompactionEvent) -> Void)?
 
     /// ECG records banked since its retention sweep last ran, PER DEVICE, on the same terms as the two
     /// counters below and for the same reason: the sweep is per device, so a shared counter would let one
@@ -117,7 +144,9 @@ public actor WhoopStore {
             try db.execute(sql: "PRAGMA temp_store = MEMORY")
         }
         config.busyMode = .timeout(5)
-        let pool = try await StoreOpenGate.shared.openAndMigrate(path: path, configuration: config)
+        let mayCompact = await WhoopStore.compactionAllowed?() ?? false
+        let pool = try await StoreOpenGate.shared.openAndMigrate(path: path, configuration: config,
+                                                                 mayCompact: mayCompact)
         self.init(preMigrated: pool)
     }
 

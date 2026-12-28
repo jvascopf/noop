@@ -171,4 +171,15 @@ final class BackupSyncTests: XCTestCase {
         XCTAssertTrue(FolderBackup.isICloudPath("/Users/x/Library/Mobile Documents/com~apple~CloudDocs/NOOP"))
         XCTAssertFalse(FolderBackup.isICloudPath("/var/mobile/Containers/Data/Application/U/Documents/Backups"))
     }
+
+    /// Personal fork: a snapshot still being written is neither listed, restored from nor counted.
+    func testAStagingFileIsNotASnapshot() {
+        let name = BackupSync.snapshotName(1_797_026_373_000)
+        let staging = name + "." + BackupSync.stagingExtension
+        XCTAssertTrue(BackupSync.isStagingFile(staging))
+        XCTAssertFalse(BackupSync.isStagingFile(name))
+        XCTAssertFalse(BackupSync.isSnapshot(staging))
+        XCTAssertFalse(BackupSync.isBackupFile(staging))
+        XCTAssertFalse(BackupSync.isStagingFile("holiday.noopbak.partial"))
+    }
 }

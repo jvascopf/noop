@@ -207,11 +207,16 @@ extension WhoopStore {
     /// reads HR at its frontier. The version changes the persisted watermark once so the normal recent
     /// window is recomputed. Older persisted scores remain until explicitly rescored; raw legacy intervals
     /// stay on disk.
+    ///
+    /// Personal fork: a compacted stream (`StoreCompaction`) has no rowid and reads its insert counter, which
+    /// starts at the old frontier, so compacting a store does not move the fingerprint.
     public nonisolated func analysisFingerprint() async throws -> String {
         try syncRead { db in
+            let triggers = try Set(String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'trigger'"))
+            func frontier(_ table: String) -> String { StoreCompaction.streamFrontierSQL(table, triggers: triggers) }
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT
-                  (SELECT COALESCE(MAX(rowid), 0) FROM hrSample) AS h,
+                  \(frontier("hrSample")) AS h,
                   (SELECT COALESCE(MAX(rowid), 0) FROM ppgHrSample) AS p,
                   (SELECT COALESCE(MAX(rowid), 0) FROM rrInterval) AS r,
                   (SELECT COUNT(*) FROM rrInterval WHERE srcChannel = 5
@@ -223,18 +228,18 @@ extension WhoopStore {
                   (SELECT COALESCE(GROUP_CONCAT(identity, ';'), '') FROM
                     (SELECT QUOTE(id) || ':' || QUOTE(brand) || ':' || QUOTE(model) || ':' || QUOTE(status) AS identity
                      FROM pairedDevice ORDER BY id)) AS registry,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM respSample) AS x,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM gravitySample) AS g,
+                  \(frontier("respSample")) AS x,
+                  \(frontier("gravitySample")) AS g,
                   (SELECT COALESCE(MAX(rowid), 0) FROM sleepStateSample) AS s,
                   (SELECT COALESCE(MAX(rowid), 0) FROM event) AS e,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM spo2Sample) AS o,
-                  (SELECT COALESCE(MAX(rowid), 0) FROM skinTempSample) AS t,
+                  \(frontier("spo2Sample")) AS o,
+                  \(frontier("skinTempSample")) AS t,
                   (SELECT COALESCE(MAX(rowid), 0) FROM stepSample) AS z
                 """) else { return "" }
             let keys = ["h", "p", "r", "x", "g", "s", "e", "o", "t", "z"]
             let tails = keys.map { key -> String in
-                let frontier: Int = row[key]
-                return key + String(frontier)
+                let value: Int = row[key]
+                return key + String(value)
             }
             let historyCount: Int = row["w5"]
             let registry: String = row["registry"]
