@@ -6,7 +6,7 @@
 >
 > **Install NOOP on macOS by downloading `NOOP.app` directly from
 > [Releases](https://github.com/ryanbr/noop/releases)** — Apple Silicon + Intel, drag to Applications.
-> See **First launch on macOS** in the [README](../README.md#download) for the one-time Gatekeeper step
+> See **First launch on macOS** in the [README](../README-NOOP.md#download) for the one-time Gatekeeper step
 > (NOOP ships anonymously and isn't notarized, so macOS blocks it on first open until you clear the
 > download quarantine flag).
 
