@@ -832,6 +832,14 @@ final class IntelligenceEngine: ObservableObject {
     func analyzeRecent(maxDays: Int = 21, force: Bool = true, skipIfUnchanged: Bool = false,
                        triggerLabel: String? = nil, preserveUnscoredHistory: Bool = false,
                        onPersisted: (() -> Void)? = nil) async {
+        // Personal fork: never score a day whose sensor rows have aged out (`SensorRetention`). A full-history
+        // repair then covers the days that still have them and counts as done.
+        let requestedDays = maxDays
+        let clampNow = Int(Date().timeIntervalSince1970)
+        let maxDays = SensorRetention.scorableDays(
+            requested: requestedDays,
+            nowLocalMidnight: Self.midnightLocal(clampNow, offsetSec: TimeZone.current.secondsFromGMT()),
+            prunedBefore: Self.sensorRowsPrunedBefore, lookbackSeconds: StreamReadCap.lookbackSeconds)
         // #899-A: a concurrent pass already holds the lock. A NON-forced idle tick is safe to drop (the
         // in-flight pass already covers the same window). But a FORCED call is a real update path (a
         // post-backfill rescore after a sync) , dropping it would leave a freshly-synced night unscored
@@ -3136,7 +3144,7 @@ final class IntelligenceEngine: ObservableObject {
             assertionExpiries: RescoreBackgroundScheduler.assertionExpiries - reScoreExpiriesAtStart,
             backgroundedAtEnd: RescoreBackgroundScheduler.isBackgrounded), nil)
         completedPasses += 1
-        lastCompletedPassDays = maxDays
+        lastCompletedPassDays = requestedDays
         onPassCompleted?()
         // #1681: a pass that completes while leaving the mark SET looks identical in a capture to one that
         // cleared it. Rare-event evidence, so always-on: it costs a line only when it actually happens,
@@ -3154,6 +3162,46 @@ final class IntelligenceEngine: ObservableObject {
     /// `analyzeRecent` scored against. A non-forced tick whose current fingerprint equals this skips the
     /// 21-day rescore; cleared implicitly by any scoring-stream insert (the fingerprint moves), so it self-heals.
     private static let analyzeWatermarkKey = "noop.analyzeWatermark"
+
+    // MARK: Personal fork: sensor rows older than `SensorRetention.days`
+
+    private static let sensorPrunedBeforeKey = "noop.sensorRowsPrunedBefore"
+    private static let sensorPruneDoneKey = "noop.sensorRowsPruneDoneFor"
+
+    /// The latest cutoff a prune has started for; days before it may lack their sensor rows.
+    static var sensorRowsPrunedBefore: Int? {
+        UserDefaults.standard.object(forKey: sensorPrunedBeforeKey) as? Int
+    }
+
+    /// Once a day, delete the sensor rows that have passed `SensorRetention.days`. Waits for the full-history
+    /// repairs, which still need them, and gives way to a sync or a scoring pass; what is left goes next time.
+    func pruneOldSensorRowsIfDue(isSyncing: @escaping @MainActor () -> Bool) async {
+        let defaults = UserDefaults.standard
+        guard !Self.historyRepairIsPending(effortDone: defaults.bool(forKey: Self.effortRescoreFlagKey),
+                                           sleepWearDone: defaults.bool(forKey: Self.sleepWearRescoreFlagKey)),
+              defaults.bool(forKey: Self.restingHRRescoreFlagKey),
+              defaults.bool(forKey: Self.timestampHealFlagKey),
+              !defaults.bool(forKey: Self.timestampHealPendingKey) else { return }
+        let cutoff = SensorRetention.cutoff(now: Int(Date().timeIntervalSince1970),
+                                            tzOffsetSeconds: TimeZone.current.secondsFromGMT())
+        guard defaults.integer(forKey: Self.sensorPruneDoneKey) < cutoff, !computing, !isSyncing(),
+              let store = await repo.storeHandle() else { return }
+        // Recorded before the first row goes, so an interrupted prune is already respected by scoring.
+        defaults.set(max(cutoff, Self.sensorRowsPrunedBefore ?? 0), forKey: Self.sensorPrunedBeforeKey)
+        do {
+            let deleted = try await store.pruneSensorRows(before: cutoff) { [weak self] in
+                await MainActor.run { self == nil || self?.computing == true || isSyncing() }
+            }
+            let stopped = computing || isSyncing() || Task.isCancelled
+            if !stopped { defaults.set(cutoff, forKey: Self.sensorPruneDoneKey) }
+            if deleted > 0 {
+                DeviceEventLog.append("Store: deleted \(deleted) sensor rows older than \(SensorRetention.days) days"
+                                      + (stopped ? ", more to do" : ""))
+            }
+        } catch {
+            DeviceEventLog.append("Store: deleting old sensor rows failed: \(error)")
+        }
+    }
 
     /// Forget the watermark so the next tick rescores although no scoring stream grew. A wipe of a device's
     /// recordings needs it: the fingerprint reads each stream's rowid frontier, which a delete that spares a
